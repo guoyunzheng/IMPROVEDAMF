@@ -197,6 +197,14 @@ class MetaworldLowdimRunner(BaseLowdimRunner):
 
         env = self.env
 
+        history_source = getattr(policy, 'action_source', 'gaussian') == 'history'
+        if history_source:
+            if self.n_latency_steps != 0:
+                raise ValueError("History action initialization currently requires n_latency_steps=0")
+            if self.n_obs_steps != policy.n_obs_steps or self.n_action_steps != policy.n_action_steps:
+                raise ValueError("Runner and history policy must use the same observation/action steps")
+            history_steps = policy.n_obs_steps - 1
+
         # plan for rollout
         n_envs = len(self.env_fns)
         n_inits = len(self.env_init_fn_dills)
@@ -229,6 +237,8 @@ class MetaworldLowdimRunner(BaseLowdimRunner):
             # start rollout
             obs = env.reset()
             past_action = None
+            if history_source:
+                past_action = np.zeros((n_envs, history_steps, policy.action_dim), dtype=np.float32)
             policy.reset()
             infos = None
             chunk_cartesian_action_trajectories = [[] for _ in range(n_envs)]
@@ -243,7 +253,9 @@ class MetaworldLowdimRunner(BaseLowdimRunner):
                     # handle n_latency_steps by discarding the last n_latency_steps
                     'obs': obs[...,:self.n_obs_steps,:Do].astype(np.float32)
                 }
-                if self.past_action and (past_action is not None):
+                if history_source:
+                    np_obs_dict['past_action'] = past_action.copy()
+                elif self.past_action and (past_action is not None):
                     # TODO: not tested
                     np_obs_dict['past_action'] = past_action[
                         :,-(self.n_obs_steps-1):].astype(np.float32)
@@ -274,7 +286,12 @@ class MetaworldLowdimRunner(BaseLowdimRunner):
                 # step env
                 obs, reward, done, infos = env.step(action)
                 done = np.all(done)
-                past_action = action
+                if history_source:
+                    # Keep only commands passed to env.step, not the unused
+                    # prediction tail. Accumulate across single-action calls.
+                    past_action = np.concatenate((past_action, action), axis=1)[:, -history_steps:].copy()
+                else:
+                    past_action = action
 
                 # update pbar
                 pbar.update(action.shape[1])

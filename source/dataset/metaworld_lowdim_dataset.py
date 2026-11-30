@@ -20,8 +20,12 @@ class MetaworldLowdimDataset(BaseLowdimDataset):
             seed=42,
             val_ratio=0.0,
             max_train_episodes=None,
+            action_history_steps=0,
             ):
         super().__init__()
+        if type(action_history_steps) is not int or not 0 <= action_history_steps < horizon:
+            raise ValueError("action_history_steps must be an integer in [0, horizon)")
+        self.action_history_steps = action_history_steps
         zarr_path = f"data/demos/metaworld/{task}/demo.zarr"
         self.replay_buffer = ReplayBuffer.copy_from_path(
             zarr_path, keys=[obs_key, action_key])
@@ -88,6 +92,24 @@ class MetaworldLowdimDataset(BaseLowdimDataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = self.sampler.sample_sequence(idx)
         data = self._sample_to_data(sample)
+
+        if self.action_history_steps:
+            # Derive the current decision from the original episode indices.
+            # sample_sequence repeats the first expert action for left padding;
+            # those copies must never be used as previously issued commands.
+            buffer_start, _, sample_start, _, _, episode = self.sampler.indices[idx]
+            decision = int(buffer_start - sample_start + self.action_history_steps)
+            episode_start = int(self.replay_buffer.episode_ends[episode - 1]) if episode else 0
+            episode_end = int(self.replay_buffer.episode_ends[episode])
+            if not episode_start <= decision < episode_end:
+                raise ValueError("History sample has no valid current decision in its episode")
+            history = np.zeros((self.action_history_steps, data['action'].shape[-1]),
+                               dtype=data['action'].dtype)
+            first = max(episode_start, decision - self.action_history_steps)
+            count = decision - first
+            if count:
+                history[-count:] = self.replay_buffer[self.action_key][first:decision]
+            data['past_action'] = history
 
         torch_data = dict_apply(data, torch.from_numpy)
         return torch_data

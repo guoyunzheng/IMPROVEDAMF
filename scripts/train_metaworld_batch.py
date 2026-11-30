@@ -73,6 +73,7 @@ KMF_CONFIG_KEYS = {"kmf_alpha", "kmf_gamma_max"}
 OPTIONAL_CONFIG_KEYS = {"mf_epochs", "flow_ratio", "mf_target_type"} | GAP_CONFIG_KEYS | KMF_CONFIG_KEYS
 MEAN_FLOW_CONFIGS = {
     "train_adaptive_mean_flow_transformer_lowdim_workspace",
+    "train_action_adaptive_mean_flow_transformer_lowdim_workspace",
     "train_mean_flow_transformer_lowdim_workspace",
 }
 SUMMARY_FIELDS = [
@@ -150,7 +151,9 @@ def load_config(path, args=None):
         if cfg.get("kmf_gamma_max", 0.5) > 1:
             raise ValueError("kmf_gamma_max must lie in [0, 1]")
     if GAP_CONFIG_KEYS & cfg.keys():
-        if cfg["config_name"] != "train_adaptive_mean_flow_transformer_lowdim_workspace":
+        if cfg["config_name"] not in (
+                "train_adaptive_mean_flow_transformer_lowdim_workspace",
+                "train_action_adaptive_mean_flow_transformer_lowdim_workspace"):
             raise ValueError("Gap weighting currently requires AMF lowdim")
         if cfg.get("gap_weighting", "off") not in ("off", "progressive", "constant_small_gap"):
             raise ValueError("gap_weighting must be off, progressive or constant_small_gap")

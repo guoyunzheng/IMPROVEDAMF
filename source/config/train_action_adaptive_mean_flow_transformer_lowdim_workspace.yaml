@@ -1,0 +1,23 @@
+# Action-space A2A adaptation: retain the AMF Transformer, JVP targets and
+# per-action time schedule. Source = causal command prefix + last-command hold.
+defaults:
+  - train_adaptive_mean_flow_transformer_lowdim_workspace
+  - override task: metaworld/metaworld_lowdim
+  - _self_
+
+name: action_adaptive_mean_flow_transformer_lowdim
+exp_name: history_source
+
+policy:
+  action_source: history
+  # Optional perturbation in normalized action units; 0 is deterministic.
+  history_source_noise_std: 0.0
+
+task:
+  dataset:
+    # Current decision is at n_obs_steps-1; history excludes that command.
+    action_history_steps: ${eval:'${n_obs_steps}-1'}
+
+training:
+  # Gaussian-source checkpoints are not compatible with this source path.
+  resume: False

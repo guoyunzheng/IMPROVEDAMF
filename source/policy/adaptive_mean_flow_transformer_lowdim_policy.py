@@ -1,4 +1,5 @@
 from typing import Dict, Tuple
+import math
 import numpy as np
 import torch
 import torch.nn as nn
@@ -60,9 +61,24 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
             mf_target_type="meanflow",
             kmf_alpha=0.1,
             kmf_gamma_max=0.5,
+            action_source="gaussian",
+            history_source_noise_std=0.0,
             # parameters passed to step
             **kwargs):
         super().__init__()
+
+        if action_source not in ("gaussian", "history"):
+            raise ValueError("action_source must be gaussian or history")
+        if not math.isfinite(history_source_noise_std) or history_source_noise_std < 0:
+            raise ValueError("history_source_noise_std must be finite and nonnegative")
+        if action_source == "history" and not (2 <= n_obs_steps <= horizon):
+            raise ValueError("History initialization requires 2 <= n_obs_steps <= horizon")
+        if not 1 <= n_action_steps <= horizon - n_obs_steps + 1:
+            raise ValueError("n_action_steps exceeds the available future action horizon")
+        if not isinstance(num_inference_steps, int) or num_inference_steps < 1:
+            raise ValueError("num_inference_steps must be a positive integer")
+        self.action_source = action_source
+        self.history_source_noise_std = history_source_noise_std
 
         # create diffusion model
         input_dim = action_dim
@@ -116,6 +132,24 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
 
     def model_call(self, trajectory, t, r, cond):
         return self.model(trajectory, t, r, cond)
+
+    def history_source(self, past_action):
+        """Causal command prefix followed by a hold of the most recent command.
+
+        Inputs are physical (unnormalized) commands, oldest first, strictly
+        before the current decision. Missing history is padded with physical
+        zeros by the dataset/runner, never with the first expert command.
+        """
+        if (past_action.ndim != 3 or past_action.shape[1:] !=
+                (self.n_obs_steps - 1, self.action_dim)):
+            raise ValueError("past_action must have shape (B, n_obs_steps-1, action_dim)")
+        history = self.normalizer['action'].normalize(past_action)
+        source = torch.cat((history, history[:, -1:].expand(
+            -1, self.horizon - history.shape[1], -1)), dim=1)
+        if self.history_source_noise_std > 0:
+            # Optional perturbations are measured in normalized action units.
+            source = source + self.history_source_noise_std * torch.randn_like(source)
+        return source
 
 
     def sample_t_r(self, batch_size, device, return_mask=False):
@@ -191,8 +225,11 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
 
         # set step values
         #t_vals = torch.linspace(1.0, 0.0, self.num_inference_steps + 1, device=trajectory.device)
-        r_traj = torch.zeros_like(t_traj)
+        initial_t = t_traj
         for i in range(self.num_inference_steps):
+            # Integrate each action's interval once, including multi-step runs.
+            t_traj = initial_t * (1 - i / self.num_inference_steps)
+            r_traj = initial_t * (1 - (i + 1) / self.num_inference_steps)
             # 1. apply conditioning
             trajectory[condition_mask] = condition_data[condition_mask]
             # t = t_vals[[i]].expand(B)
@@ -219,9 +256,13 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
         obs_dict: must include "obs" key
         result: must include "action" key
         """
-        assert 'past_action' not in obs_dict # not implemented yet
+        history_source = getattr(self, 'action_source', 'gaussian') == 'history'
+        if history_source and 'past_action' not in obs_dict:
+            raise ValueError("History initialization requires past_action from the runner")
+        if not history_source:
+            assert 'past_action' not in obs_dict
 
-        value = next(iter(obs_dict.values()))
+        value = obs_dict['obs']
         B = value.shape[0]
         T = self.horizon
         Da = self.action_dim
@@ -254,8 +295,27 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
         cond_data = torch.zeros(size=shape, device=device, dtype=dtype)
         cond_mask = torch.zeros_like(cond_data, dtype=torch.bool)
 
-        # Create initial noisy action trajectory
-        if self.prev_action_pred is None:
+        # A2A-style action source; the AMF trajectory/time representation stays
+        # unchanged. Refreshes also use command history, never pure noise.
+        if history_source:
+            source = self.history_source(obs_dict['past_action'])
+            if source.shape != cond_data.shape:
+                raise ValueError("past_action and obs batch sizes disagree")
+            refresh = (self.refresh_every is not None
+                       and self.steps_since_refresh >= self.refresh_every)
+            if self.prev_action_pred is None or refresh:
+                trajectory = source
+                t_traj = torch.ones_like(t_traj)
+                self.steps_since_refresh = 0
+            else:
+                if self.prev_action_pred.shape != source.shape:
+                    raise ValueError("Call reset() before changing the rollout batch size")
+                # The runner executes n_action_steps commands between calls.
+                shift = self.n_action_steps
+                init_traj = torch.cat((self.prev_action_pred[:, shift:],
+                    self.prev_action_pred[:, -1:].expand(-1, shift, -1)), dim=1)
+                trajectory = t_traj.unsqueeze(-1) * source + (1 - t_traj.unsqueeze(-1)) * init_traj
+        elif self.prev_action_pred is None:
             trajectory = torch.randn_like(cond_data)
             t_traj = torch.ones_like(t_traj)
 
@@ -286,7 +346,7 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
         naction_pred = nsample[...,:Da]
 
         action_pred = self.normalizer['action'].unnormalize(naction_pred)
-        self.prev_action_pred = naction_pred
+        self.prev_action_pred = naction_pred.detach()
         self.steps_since_refresh += 1
 
         # get action
@@ -303,6 +363,10 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
     def reset_history(self):
         self.prev_action_pred = None
         self.steps_since_refresh = 0
+
+    def reset(self):
+        # The runner calls reset() for each new batch of episodes.
+        self.reset_history()
 
     # ========= training  ============
     def set_normalizer(self, normalizer: LinearNormalizer):
@@ -325,7 +389,9 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
     def compute_loss(self, batch, gap_context=None, return_diagnostics=False):
         # normalize input
         assert 'valid_mask' not in batch
-        nbatch = self.normalizer.normalize(batch)
+        # History commands share the action normalizer, not a separately fit
+        # field that would assign a different scale to the source endpoint.
+        nbatch = self.normalizer.normalize({key: batch[key] for key in ('obs', 'action')})
         obs = nbatch['obs']
         nactions = nbatch['action']
         batch_size = nactions.shape[0]
@@ -334,7 +400,14 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
 
         # handle different ways of passing observation
         cond = None
-        e = torch.randn_like(nactions)
+        if getattr(self, 'action_source', 'gaussian') == 'history':
+            if 'past_action' not in batch:
+                raise ValueError("History training requires dataset.action_history_steps=n_obs_steps-1")
+            e = self.history_source(batch['past_action'])
+            if e.shape != nactions.shape:
+                raise ValueError("History source and target action shapes disagree")
+        else:
+            e = torch.randn_like(nactions)
         if gap_context is not None or return_diagnostics:
             t, r, fm_mask = self.sample_t_r(batch_size, nactions.device, return_mask=True)
         else:

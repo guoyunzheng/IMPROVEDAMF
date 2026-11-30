@@ -45,6 +45,11 @@ class TrainMeanFlowLowdimWorkspace(BaseWorkspace):
 
         # configure model
         self.model: MeanFlowTransformerLowdimPolicy = hydra.utils.instantiate(cfg.policy)
+        if getattr(self.model, 'action_source', 'gaussian') == 'history':
+            if cfg.get('n_latency_steps', 0) != 0:
+                raise ValueError("History action initialization currently requires n_latency_steps=0")
+            if cfg.task.dataset.get('action_history_steps', 0) != self.model.n_obs_steps - 1:
+                raise ValueError("Set dataset.action_history_steps=n_obs_steps-1 for history initialization")
         self.gap_cfg = gap_config(cfg.training.get('progressive_gap_weighting'))
         if self.gap_cfg['enabled'] and not isinstance(self.model, AdaptiveMeanFlowTransformerLowdimPolicy):
             raise ValueError("Progressive gap weighting currently supports AMF lowdim only")
@@ -73,6 +78,10 @@ class TrainMeanFlowLowdimWorkspace(BaseWorkspace):
         self._loaded_training_cfg = None
 
     def load_payload(self, payload, exclude_keys=None, include_keys=None, **kwargs):
+        saved_source = payload['cfg'].policy.get('action_source', 'gaussian')
+        current_source = self.cfg.policy.get('action_source', 'gaussian')
+        if saved_source != current_source:
+            raise ValueError("Cannot resume with a different action_source; start a fresh training run")
         # New checkpoints explicitly record the NEXT training position. The
         # visible epoch/global_step still identify the completed evaluation row.
         if include_keys is not None:
@@ -415,6 +424,10 @@ class TrainMeanFlowLowdimWorkspace(BaseWorkspace):
                         # sample trajectory from training set, and evaluate difference
                         batch = dict_apply(train_sampling_batch, lambda x: x.to(device, non_blocking=True))
                         obs_dict = {'obs': batch['obs']}
+                        if getattr(policy, 'action_source', 'gaussian') == 'history':
+                            obs_dict['past_action'] = batch['past_action']
+                        if hasattr(policy, 'reset_history'):
+                            policy.reset_history()
                         gt_action = batch['action']
                         result = policy.predict_action(obs_dict)
                         if hasattr(policy, 'reset_history'):
