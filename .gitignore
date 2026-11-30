@@ -1,6 +1,15 @@
 # Local documentation (keep the upstream README on this computer).
 /README*
 
+# Local paper reading materials and translations.
+/output/pdf/
+/outputs/paper_translations/
+/tmp/pdfs/
+/tmp/mem-code-review/
+
+# Temporary downloads, inspection files, and locally installed test dependencies.
+/tmp/
+
 # Python environments, build products, and caches.
 __pycache__/
 *.py[cod]
