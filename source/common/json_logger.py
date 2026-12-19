@@ -37,6 +37,21 @@ def read_json_log(path: str,
     df = pd.read_json(json_buf, **kwargs)
     return df
 
+def trim_incomplete_epochs(path, next_epoch):
+    """Discard uncheckpointed rows before replaying their epochs."""
+    if not os.path.exists(path):
+        return
+    with open(path, 'rb+') as stream:
+        while True:
+            start = stream.tell()
+            line = stream.readline()
+            if not line:
+                break
+            if not line.endswith(b'\n') or json.loads(line)['epoch'] >= next_epoch:
+                stream.truncate(start)
+                break
+
+
 class JsonLogger:
     def __init__(self, path: str,
             filter_fn: Optional[Callable[[str,Any],bool]]=None):

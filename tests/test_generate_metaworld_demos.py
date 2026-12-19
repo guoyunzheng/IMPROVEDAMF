@@ -40,7 +40,7 @@ class DemoGenerationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "demo.zarr"
             env = FakeEnv()
-            with patch("scripts.generate_metaworld_demos.gym.make", return_value=env), \
+            with patch("scripts.generate_metaworld_demos.make_env", return_value=env), \
                  patch("scripts.generate_metaworld_demos.get_policy") as policy:
                 policy.return_value.get_action.return_value = np.ones(4)
                 generate_demos("reach_v3", num_demos=2, output=output, max_attempts=3)
@@ -56,7 +56,7 @@ class DemoGenerationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "demo.zarr"
             env = FakeEnv()
-            with patch("scripts.generate_metaworld_demos.gym.make", return_value=env), \
+            with patch("scripts.generate_metaworld_demos.make_env", return_value=env), \
                  patch("scripts.generate_metaworld_demos.get_policy") as policy:
                 policy.return_value.get_action.return_value = np.ones(4)
                 with self.assertRaisesRegex(RuntimeError, "Collected 0/1"):

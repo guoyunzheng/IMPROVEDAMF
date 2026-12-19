@@ -18,6 +18,13 @@ class BaseWorkspace:
         self.cfg = cfg
         self._output_dir = output_dir
         self._saving_thread = None
+        self._saving_error = None
+
+    def wait_for_checkpoint(self):
+        if self._saving_thread is not None:
+            self._saving_thread.join()
+        if self._saving_error is not None:
+            raise RuntimeError("Checkpoint write failed") from self._saving_error
 
     @property
     def output_dir(self):
@@ -63,6 +70,7 @@ class BaseWorkspace:
             include_keys=None,
             use_thread=True,
             exclude_obs_encoder=False):
+        self.wait_for_checkpoint()
         if path is None:
             path = pathlib.Path(self.output_dir).joinpath('checkpoints', f'{tag}.ckpt')
         else:
@@ -95,12 +103,23 @@ class BaseWorkspace:
                         payload['state_dicts'][key] = value.state_dict()
             elif key in include_keys:
                 payload['pickles'][key] = dill.dumps(value)
+        def write_payload():
+            temporary = path.with_suffix(path.suffix + '.tmp')
+            try:
+                with temporary.open('wb') as stream:
+                    torch.save(payload, stream, pickle_module=dill)
+                os.replace(temporary, path)
+            except Exception as exc:
+                temporary.unlink(missing_ok=True)
+                if not use_thread:
+                    raise
+                self._saving_error = exc
+
         if use_thread:
-            self._saving_thread = threading.Thread(
-                target=lambda : torch.save(payload, path.open('wb'), pickle_module=dill))
+            self._saving_thread = threading.Thread(target=write_payload)
             self._saving_thread.start()
         else:
-            torch.save(payload, path.open('wb'), pickle_module=dill)
+            write_payload()
         return str(path.absolute())
 
     def get_checkpoint_path(self, tag='latest'):
@@ -127,7 +146,8 @@ class BaseWorkspace:
             path = self.get_checkpoint_path(tag=tag)
         else:
             path = pathlib.Path(path)
-        payload = torch.load(path.open('rb'), pickle_module=dill, **kwargs)
+        with path.open('rb') as stream:
+            payload = torch.load(stream, pickle_module=dill, **kwargs)
         self.load_payload(payload,
             exclude_keys=exclude_keys,
             include_keys=include_keys)
@@ -166,7 +186,8 @@ class BaseWorkspace:
 
 def _copy_to_cpu(x):
     if isinstance(x, torch.Tensor):
-        return x.detach().to('cpu')
+        # CPU training otherwise shares storage with an asynchronous writer.
+        return x.detach().to('cpu', copy=True)
     elif isinstance(x, dict):
         result = dict()
         for k, v in x.items():

@@ -42,6 +42,90 @@ class BatchTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 batch.load_config(self.config_file(**changes))
 
+    def test_ebbflow_preset_and_sampler_controls(self):
+        cfg = batch.load_config(batch.DEFAULT_CONFIG.with_name("metaworld_ebbflow.json"))
+        self.assertEqual((len(cfg["tasks"]), cfg["seeds"]), (16, [42]))
+        cmd = batch.build_train_command(cfg, dict(task="reach", seed=42, output_dir=self.root))
+        for arg in ("training.num_epochs=300", "++training.flow_ratio_schedule.fm_only_epochs=50",
+                    "flow_ratio=0.5", "training.interval_sampler=ebbflow"):
+            self.assertIn(arg, cmd)
+        for mode in batch.INTERVAL_SAMPLERS:
+            args = SimpleNamespace(interval_sampler=mode)
+            self.assertEqual(batch.load_config(batch.DEFAULT_CONFIG, args)["interval_sampler"], mode)
+        for invalid in (dict(max_retries=-1), dict(gradient_accumulate_every=0),
+                        dict(interval_sampler="bad"), dict(reevaluate=True, eval_start_seed=100000),
+                        dict(interval_sampler="ebbflow", config_name="train_mean_flow_transformer_lowdim_workspace")):
+            with self.assertRaises(ValueError):
+                batch.load_config(self.config_file(**invalid))
+
+    def test_retry_resumes_checkpoint_and_failed_evaluation_only(self):
+        cfg = dict(self.cfg, tasks=["reach"], max_retries=1, reevaluate=True)
+        directory = self.root / "experiment"
+        train_calls, eval_calls = [], []
+        def train_command(config, job):
+            train_calls.append(job["resume"])
+            output = Path(job["output_dir"])
+            (output / "checkpoints").mkdir(parents=True, exist_ok=True)
+            (output / "checkpoints/latest.ckpt").touch()
+            (output / "checkpoints/epoch=0050-test_mean_score=1.000.ckpt").touch()
+            rows = [dict(epoch=50, fm_ratio=1, train_seconds=2, train_peak_mib=10),
+                    dict(epoch=500, fm_ratio=.5, train_seconds=4, train_peak_mib=30)]
+            (output / "logs.json.txt").write_text(
+                "".join(json.dumps({**r, "test/mean_score": 1.}) + "\n" for r in rows))
+            return [sys.executable, "-c", "exit(0)" if job["resume"] else "exit(1)"]
+        def eval_command(job, checkpoint, destination):
+            eval_calls.append(checkpoint.name)
+            destination.mkdir()
+            # Simulate a missing JSON after the final checkpoint evaluation.
+            if job["stage"] == "best" or job["last_attempts"] == 3:
+                (destination / "eval_log.json").write_text('{"test/mean_score":0.82}')
+            return [sys.executable, "-c", "pass"]
+        with patch.object(batch.BatchRunner, "prepare_data"), \
+             patch.object(batch, "build_train_command", side_effect=train_command), \
+             patch.object(batch, "evaluation_command", side_effect=eval_command):
+            runner = batch.BatchRunner(cfg, directory)
+            self.assertEqual(runner.run(), 1)
+            self.assertEqual(train_calls, [False, True])
+            self.assertEqual(runner.jobs[0]["best_eval_score"], .82)
+            with self.assertRaises(ValueError):
+                batch.BatchRunner(dict(cfg, num_epochs=3), directory).run(resume=True)
+            resumed = batch.BatchRunner(cfg, directory)
+            self.assertEqual(resumed.run(resume=True), 0)
+            self.assertEqual(batch.BatchRunner(cfg, directory).run(resume=True), 0)
+            self.assertEqual(train_calls, [False, True])
+            self.assertEqual(eval_calls, ["epoch=0050-test_mean_score=1.000.ckpt"] + ["latest.ckpt"] * 3)
+            self.assertEqual(resumed.jobs[0]["last_eval_score"], .82)
+            row = resumed.metrics(resumed.jobs[0])
+            self.assertEqual((row["fm_peak_mib"], row["mixed_peak_mib"], row["train_seconds"]), (10, 30, 6))
+            self.assertEqual(row["last_score_epoch"], 500)
+
+    def test_concurrent_resume_is_rejected(self):
+        with batch.batch_lock(self.root):
+            with self.assertRaisesRegex(ValueError, 'locked'):
+                batch.BatchRunner(self.cfg, self.root).run(resume=True)
+
+    def test_missing_best_does_not_block_last_or_repeat_it_on_resume(self):
+        cfg = dict(self.cfg, tasks=["reach"], reevaluate=True)
+        runner = batch.BatchRunner(cfg, self.root)
+        job = runner.jobs[0]
+        job.update(stage="best", status="failed", error="missing")
+        pending = []
+        runner.advance(job, pending)
+        self.assertEqual(pending.pop()["stage"], "last")
+        destination = self.root / "evaluation"
+        destination.mkdir()
+        (destination / "eval_log.json").write_text('{"test/mean_score":0.64}')
+        job.update(status="succeeded", last_eval_dir=str(destination))
+        runner.advance(job, pending)
+        self.assertEqual((job["stage"], job["status"], job["last_eval_score"]), ("best", "failed", .64))
+        resumed = batch.BatchRunner(cfg, self.root)
+        resumed.restore()
+        job = resumed.jobs[0]
+        job.update(status="succeeded", best_eval_dir=str(destination))
+        resumed.advance(job, pending)
+        self.assertEqual(job["status"], "succeeded")
+        self.assertEqual(pending, [])
+
     def test_dry_run_does_not_create_output_or_spawn(self):
         output = self.root / "not-created"
         path = self.config_file(output_root=str(output))
@@ -52,6 +136,42 @@ class BatchTests(unittest.TestCase):
         spawn.assert_not_called()
         self.assertIn("drawer-open", stream.getvalue())
         self.assertNotIn("pick-out-of-hole", stream.getvalue())
+
+    def test_named_batch_dry_run_routes_all_jobs_to_requested_directory(self):
+        output = self.root / "named-batches"
+        name = "AMF_EbbFlow_50_250_seed42"
+        path = self.config_file(output_root=str(output), tasks=["reach", "push"], seeds=[0, 42])
+        stream = io.StringIO()
+        with patch.object(batch.subprocess, "Popen") as spawn, \
+             patch.object(batch, "build_train_command", wraps=batch.build_train_command) as commands, \
+             contextlib.redirect_stdout(stream):
+            self.assertEqual(batch.main([
+                "--config", str(path), "--batch-name", name,
+                "--interval-sampler", "ebbflow", "--dry-run",
+            ]), 0)
+        expected_directory = (output / name).resolve()
+        self.assertIn(f"Batch directory: {expected_directory}", stream.getvalue())
+        self.assertEqual(commands.call_count, 4)
+        for call in commands.call_args_list:
+            job = call.args[1]
+            self.assertEqual(Path(job["output_dir"]),
+                             expected_directory / f"{job['task']}_seed{job['seed']}")
+        self.assertFalse(output.exists())
+        spawn.assert_not_called()
+
+    def test_invalid_batch_names_fail_before_output_creation_or_spawn(self):
+        output = self.root / "invalid-batches"
+        path = self.config_file(output_root=str(output))
+        for name in ("", ".", "..", "../escape", "nested/name", "nested\\name",
+                     "/tmp/escape", "C:\\escape"):
+            with self.subTest(name=name), \
+                 patch.object(batch.subprocess, "Popen") as spawn, \
+                 contextlib.redirect_stderr(io.StringIO()), \
+                 self.assertRaises(SystemExit) as raised:
+                batch.main(["--config", str(path), "--batch-name", name, "--dry-run"])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertFalse(output.exists())
+            spawn.assert_not_called()
 
     def test_epoch_cli_overrides_reach_training_and_preserve_fresh_outputs(self):
         output = self.root / "epoch-control-dry-run"
@@ -87,11 +207,13 @@ class BatchTests(unittest.TestCase):
                 batch.load_config(self.config_file(**changes))
 
     def test_existing_configs_keep_yaml_phase_settings(self):
-        for path in (batch.REPO_ROOT / "batch_configs").glob("*.json"):
+        # Legacy AMF recipes leave these fields to Hydra.
+        for path in (batch.REPO_ROOT / "batch_configs").glob("metaworld_*amf*.json"):
             with self.subTest(path=path):
                 cfg = batch.load_config(path)
                 command = batch.build_train_command(cfg, {"task": cfg["tasks"][0], "seed": 42, "output_dir": self.root})
                 self.assertFalse(any("flow_ratio" in part for part in command))
+                self.assertFalse(any("interval_sampler" in part for part in command))
 
     def test_separate_outputs_gpu_remapping_and_checkpoint_selection(self):
         cfg = {**self.cfg, "seeds": [0, 42]}

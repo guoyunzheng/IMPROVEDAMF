@@ -98,6 +98,7 @@ training:
   seed: 42
   debug: False
   resume: True
+  interval_sampler: original  # original / ebbflow / left_full (MF training only)
   flow_ratio_schedule:
     enabled: True
     fm_only_fraction: 0.8

@@ -4,10 +4,6 @@ python eval.py --checkpoint path/to/checkpoints/latest.ckpt -o data/pusht_eval_o
 """
 
 import sys
-# use line-buffering for both stdout and stderr
-sys.stdout = open(sys.stdout.fileno(), mode='w', buffering=1)
-sys.stderr = open(sys.stderr.fileno(), mode='w', buffering=1)
-
 import os
 import pathlib
 import click
@@ -16,13 +12,16 @@ import torch
 import dill
 import wandb
 import json
+import numpy as np
 from source.workspace.base_workspace import BaseWorkspace
+from source.common.training_state import isolated_rng
 
 @click.command()
 @click.option('-c', '--checkpoint', required=True)
 @click.option('-o', '--output_dir', required=True)
 @click.option('-d', '--device', default='cuda:0')
-def main(checkpoint, output_dir, device):
+@click.option('--test-start-seed', type=click.IntRange(min=0), default=None)
+def main(checkpoint, output_dir, device, test_start_seed):
     if os.path.exists(output_dir):
         click.confirm(f"Output path {output_dir} already exists! Overwrite?", abort=True)
     pathlib.Path(output_dir).mkdir(parents=True, exist_ok=True)
@@ -48,17 +47,24 @@ def main(checkpoint, output_dir, device):
 
 
     # run eval
+    if test_start_seed is not None:
+        cfg.task.env_runner.test_start_seed = test_start_seed
     env_runner = hydra.utils.instantiate(
         cfg.task.env_runner,
         output_dir=output_dir)
 
-    runner_log = env_runner.run(policy)
+    with isolated_rng(cfg.training.seed if test_start_seed is None else test_start_seed):
+        runner_log = env_runner.run(policy)
+    if test_start_seed is not None:
+        runner_log['test_start_seed'] = test_start_seed
 
     # dump log to json
     json_log = dict()
     for key, value in runner_log.items():
-        if isinstance(value, wandb.sdk.data_types.video.Video):
+        if isinstance(value, wandb.Video):
             json_log[key] = value._path
+        elif isinstance(value, np.generic):
+            json_log[key] = value.item()
         else:
             json_log[key] = value
     out_path = os.path.join(output_dir, 'eval_log.json')
@@ -67,4 +73,6 @@ def main(checkpoint, output_dir, device):
 
 
 if __name__ == '__main__':
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
     main()

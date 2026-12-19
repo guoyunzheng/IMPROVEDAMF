@@ -4,8 +4,6 @@ import argparse
 import importlib
 from pathlib import Path
 
-import gymnasium as gym
-import metaworld  # noqa: F401 — registers Meta-World environments
 import numpy as np
 import zarr
 
@@ -36,6 +34,13 @@ def get_policy(task):
     return getattr(module, class_name)()
 
 
+def make_env(task):
+    """Only require the simulator when an environment is actually created."""
+    import gymnasium as gym
+    import metaworld  # noqa: F401 — registers Meta-World environments
+    return gym.make("Meta-World/MT1", env_name=f"{task}-v3")
+
+
 def generate_demos(task, num_demos=100, output=None, max_steps=300,
                    seed=0, max_attempts=None, policy_name=None):
     """Record (obs_t, action_t), keeping only episodes that reach success.
@@ -55,7 +60,7 @@ def generate_demos(task, num_demos=100, output=None, max_steps=300,
         raise FileExistsError(f"Output already exists: {output}. Choose a new --output path.")
 
     policy = get_policy(policy_name or task)
-    env = gym.make("Meta-World/MT1", env_name=f"{task}-v3")
+    env = make_env(task)
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
         root = zarr.open_group(str(output), mode="w-")

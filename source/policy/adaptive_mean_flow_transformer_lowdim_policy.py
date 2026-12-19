@@ -7,6 +7,7 @@ from einops import rearrange
 from source.model.common.normalizer import LinearNormalizer, SingleFieldLinearNormalizer
 from source.policy.base_lowdim_policy import BaseLowdimPolicy
 from source.model.mean_flow.transformer_for_adaptive_mean_flow import TransformerForAdaptiveMeanFlow
+from source.common.ebbflow import left_anchored_times
 from source.model.diffusion.mask_generator import LowdimMaskGenerator
 
 def adaptive_l2_loss(error, gamma=0.5, c=1e-3):
@@ -109,7 +110,7 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
         return self.model(trajectory, t, r, cond)
 
 
-    def sample_t_r(self, batch_size, device):
+    def sample_t_r(self, batch_size, device, *, interval_horizon=None, interval_stats=None):
 
         T = self.horizon
         To = self.n_obs_steps
@@ -155,6 +156,23 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
         num_selected = int(self.flow_ratio * batch_size)
         indices = np.random.permutation(batch_size)[:num_selected]
         r_np[indices] = t_np[indices]
+
+        # Preserve AMF's diagonal time law. Replace only the interior rows,
+        # drawing one EbbFlow interval per action position in the sequence.
+        if interval_horizon is not None and num_selected < batch_size:
+            interior = np.ones(batch_size, dtype=bool)
+            interior[indices] = False
+            t_mf, r_mf = left_anchored_times((batch_size - num_selected, T), interval_horizon)
+            t_np[interior], r_np[interior] = t_mf, r_mf
+            if interval_stats is not None:
+                h = t_mf - r_mf
+                interval_stats.update(
+                    mf_h_max=float(interval_horizon),
+                    mf_h_mean=float(h.mean()),
+                    mf_h_observed_max=float(h.max()),
+                    fm_count=num_selected,
+                    mf_count=batch_size - num_selected,
+                )
 
         t = torch.tensor(t_np, device=device)
         r = torch.tensor(r_np, device=device)
@@ -290,6 +308,9 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
         self.prev_action_pred = None
         self.steps_since_refresh = 0
 
+    def reset(self):
+        self.reset_history()
+
     # ========= training  ============
     def set_normalizer(self, normalizer: LinearNormalizer):
         self.normalizer.load_state_dict(normalizer.state_dict())
@@ -307,7 +328,7 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
         )
         return optimizer
 
-    def compute_loss(self, batch):
+    def compute_loss(self, batch, *, interval_horizon=None, interval_stats=None):
         # normalize input
         assert 'valid_mask' not in batch
         nbatch = self.normalizer.normalize(batch)
@@ -320,7 +341,12 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
         # handle different ways of passing observation
         cond = None
         e = torch.randn_like(nactions)
-        t, r = self.sample_t_r(batch_size, nactions.device)
+        if interval_horizon is None:
+            t, r = self.sample_t_r(batch_size, nactions.device)
+        else:
+            t, r = self.sample_t_r(
+                batch_size, nactions.device,
+                interval_horizon=interval_horizon, interval_stats=interval_stats)
         t_ = rearrange(t, 'B T -> B T 1').detach().clone()
         r_ = rearrange(r, 'B T -> B T 1').detach().clone()
 
@@ -343,7 +369,7 @@ class AdaptiveMeanFlowTransformerLowdimPolicy(BaseLowdimPolicy):
                 (z, t, r),
                 (v, torch.ones_like(t), torch.zeros_like(r))
             )
-            u, dudt = torch.autograd.functional.jvp(*jvp_args, create_graph=True)
+            u, dudt = torch.autograd.functional.jvp(*jvp_args, create_graph=torch.is_grad_enabled())
             u_tgt = v - (t_ - r_)*dudt
         error = u - u_tgt.detach()
 

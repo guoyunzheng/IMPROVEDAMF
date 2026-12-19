@@ -206,6 +206,10 @@ class MetaworldLowdimRunner(BaseLowdimRunner):
         all_video_paths = [None] * n_inits
         all_rewards = [None] * n_inits
         all_prediction_times = []
+        use_cuda = torch.device(device).type == 'cuda'
+        if use_cuda:
+            start_event = torch.cuda.Event(enable_timing=True)
+            end_event = torch.cuda.Event(enable_timing=True)
         all_durations = [None] * n_inits
         all_cartesian_action_trajectories = [None] * n_inits
 
@@ -255,18 +259,22 @@ class MetaworldLowdimRunner(BaseLowdimRunner):
 
                 # run policy
                 with torch.no_grad():
-                    start_predict = time.time()
+                    if use_cuda:
+                        start_event.record(torch.cuda.current_stream(device))
+                    else:
+                        start_predict = time.perf_counter()
                     action_dict = policy.predict_action(obs_dict)
-                    end_predict = time.time()
-                    all_prediction_times.append(end_predict - start_predict)
-
-                # device_transfer
-                np_action_dict = dict_apply(action_dict,
-                    lambda x: x.detach().to('cpu').numpy())
+                    if use_cuda:
+                        end_event.record(torch.cuda.current_stream(device))
+                    else:
+                        all_prediction_times.append(time.perf_counter() - start_predict)
 
                 # handle latency_steps, we discard the first n_latency_steps actions
                 # to simulate latency
-                action = np_action_dict['action'][:,self.n_latency_steps:]
+                action = action_dict['action'][:,self.n_latency_steps:].detach().cpu().numpy()
+                if use_cuda:
+                    end_event.synchronize()
+                    all_prediction_times.append(start_event.elapsed_time(end_event) / 1000.)
                 for env_idx in range(n_envs):
                     chunk_cartesian_action_trajectories[env_idx].append(
                         action[env_idx, :, :3].copy())
