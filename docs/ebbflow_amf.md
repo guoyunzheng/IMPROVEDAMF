@@ -14,7 +14,7 @@
 
 ```text
 q = clip((p - 0.25) / 0.625, 0, 1)
-H = 0.2 + 0.8 q²
+H = 0.2 + (H_final - 0.2) q²
 a, b 独立服从 LogitNormal(-0.4, 1.0²)
 h = H a
 r = (1 - h) b
@@ -23,13 +23,15 @@ t = r + h
 
 这里 H 只限制区间长度 h。即使 H 很小，t 仍能接近 1。训练中没有额外的区间损失权重、KMF 子区间网络或 A2A 训练输入。验证损失始终沿用原版时间采样器，仿真推理沿用 AMF，环境重置时清空上一个回合的动作缓存。
 
-| 混合阶段的进度，按每轮等量更新估算 | H |
-| --- | ---: |
-| epoch 50 至 75 开始 | 0.200 |
-| epoch 150 开始 | 0.328 |
-| epoch 200 开始 | 0.556 |
-| epoch 250 开始 | 0.897 |
-| 约 epoch 262.5 至训练结束 | 1.000 |
+`--ebbflow-max-horizon` 设置二次曲线的终点 `H_final`，取值范围为 0.2 到 1.0，省略时沿用原实验的 1.0。设置 0.5 会把整段增长幅度从 0.8 缩小到 0.3。对应的批量 JSON 项为 `ebbflow_max_horizon`，单任务 Hydra 参数为 `training.ebbflow_max_horizon`。该选项仅用于 `interval_sampler=ebbflow`。同一批次恢复训练时必须保持终点不变。
+
+| 混合阶段的进度，按每轮等量更新估算 | 默认 H_final = 1.0 | H_final = 0.5 |
+| --- | ---: | ---: |
+| epoch 50 至 75 开始 | 0.200 | 0.200 |
+| epoch 150 开始 | 0.328 | 0.248 |
+| epoch 200 开始 | 0.556 | 0.333 |
+| epoch 250 开始 | 0.897 | 0.461 |
+| 约 epoch 262.5 至训练结束 | 1.000 | 0.500 |
 
 ## 在服务器启动
 
@@ -57,6 +59,20 @@ echo "PID=$!  batch=$batch"
 ```
 
 `--mf-epochs` 表示末尾混合阶段的轮数。纯 FM 轮数等于总轮数减去混合轮数。恢复时保留原来的批次名、配置和命令行覆盖项，追加 `--resume`。已完成的任务会跳过，失败的训练从最近的 latest.ckpt 继续，失败的复测可单独重试。不要将其他分支的检查点放入新实验。
+
+### 两并行，区间上限增长至 0.5
+
+在已有的独立检出目录用 `git fetch origin codex/ebbflow-amf && git merge --ff-only FETCH_HEAD` 更新代码。以下命令沿用原 300 轮配置中的 16 项任务、seed 42、GPU 0、每批 256、50 轮纯 FM 和 250 轮各半混合训练。每次实验使用新的批次名。
+
+```bash
+batch=AMF_EbbFlow_H05_FM50_Mix250_E300_P2_seed42_$(date +%Y%m%d_%H%M%S)
+mkdir -p data/outputs
+nohup python -u scripts/train_metaworld_batch.py \
+  --config batch_configs/metaworld_ebbflow.json --batch-name "$batch" \
+  --ebbflow-max-horizon 0.5 --jobs-per-gpu 2 \
+  >"data/outputs/$batch.log" 2>&1 </dev/null &
+echo "PID=$!  batch=$batch"
+```
 
 ## 如何比较
 

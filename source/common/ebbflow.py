@@ -7,12 +7,17 @@ import numpy as np
 
 
 INTERVAL_MODES = ("original", "ebbflow", "left_full")
+START_HORIZON = 0.2
 
 
-def interval_horizon(mode, optimizer_steps, total_updates):
-    """Use completed optimizer updates / the whole budget, including FM warmup."""
+def interval_horizon(mode, optimizer_steps, total_updates, *, max_horizon=1.0):
+    """Use the whole update budget, including FM, and scale the quadratic ramp to its endpoint."""
     if mode not in INTERVAL_MODES:
         raise ValueError(f"Unknown interval sampler: {mode}")
+    if type(max_horizon) not in (int, float) or not START_HORIZON <= max_horizon <= 1.0:
+        raise ValueError("ebbflow_max_horizon must be a number in [0.2, 1.0]")
+    if mode != "ebbflow" and max_horizon != 1.0:
+        raise ValueError("A custom ebbflow_max_horizon requires interval_sampler=ebbflow")
     if total_updates <= 0 or not 0 <= optimizer_steps <= total_updates:
         raise ValueError("Invalid optimizer step or training budget")
     if mode == "original":
@@ -21,7 +26,7 @@ def interval_horizon(mode, optimizer_steps, total_updates):
         return 1.0
     fraction = optimizer_steps / total_updates
     progress = min(1.0, max(0.0, (fraction - 0.25) / 0.625))
-    return 0.2 + 0.8 * progress ** 2
+    return START_HORIZON + (max_horizon - START_HORIZON) * progress ** 2
 
 
 def left_anchored_times(shape, horizon):

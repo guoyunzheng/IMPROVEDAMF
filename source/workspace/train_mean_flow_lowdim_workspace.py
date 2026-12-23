@@ -42,6 +42,7 @@ class TrainMeanFlowLowdimWorkspace(BaseWorkspace):
         # configure model
         self.model: MeanFlowTransformerLowdimPolicy = hydra.utils.instantiate(cfg.policy)
         self.interval_sampler = cfg.training.get('interval_sampler', 'original')
+        self.ebbflow_max_horizon = cfg.training.get('ebbflow_max_horizon', 1.0)
         if self.interval_sampler not in INTERVAL_MODES:
             raise ValueError(f"Unknown interval sampler: {self.interval_sampler}")
         if self.interval_sampler != 'original' and not isinstance(self.model, AdaptiveMeanFlowTransformerLowdimPolicy):
@@ -82,6 +83,7 @@ class TrainMeanFlowLowdimWorkspace(BaseWorkspace):
             next_epoch=self.epoch + 1, next_global_step=self.global_step + 1,
             optimizer_steps=self.optimizer_steps, total_updates=self.total_updates,
             interval_sampler=self.interval_sampler,
+            ebbflow_max_horizon=self.ebbflow_max_horizon,
             topk={os.path.basename(k): v for k, v in topk_manager.path_value_map.items()},
             rng=capture_rng(), lr_scheduler=lr_scheduler.state_dict())
 
@@ -151,6 +153,9 @@ class TrainMeanFlowLowdimWorkspace(BaseWorkspace):
         if resume and (resume['total_updates'] != self.total_updates
                        or resume['interval_sampler'] != self.interval_sampler):
             raise ValueError("Resume requires the original update budget and interval sampler")
+        # Checkpoints saved before this option always used the 1.0 endpoint.
+        if resume and resume.get('ebbflow_max_horizon', 1.0) != self.ebbflow_max_horizon:
+            raise ValueError("Resume requires the original ebbflow_max_horizon")
         normalizer = dataset.get_normalizer()
 
         # configure validation dataset
@@ -271,7 +276,9 @@ class TrainMeanFlowLowdimWorkspace(BaseWorkspace):
 
                         # compute loss
                         is_last_batch = batch_idx == len(batch_sizes) - 1
-                        horizon = interval_horizon(self.interval_sampler, self.optimizer_steps, self.total_updates)
+                        horizon = interval_horizon(
+                            self.interval_sampler, self.optimizer_steps, self.total_updates,
+                            max_horizon=self.ebbflow_max_horizon)
                         sampling = {}
                         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=self.enable_amp):
                             if horizon is None or flow_ratio == 1.0:

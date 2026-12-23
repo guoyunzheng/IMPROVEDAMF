@@ -27,6 +27,7 @@ the length of the trailing mixed FM/MF phase; earlier epochs use pure FM.
 duration. Omit phase options to retain the training YAML's schedule.
 --interval-sampler ebbflow samples left-anchored MF intervals with a quadratic
 horizon. Use left_full for the fixed-horizon control, original for vanilla AMF.
+--ebbflow-max-horizon sets the endpoint of the ramp from 0.2 (default 1.0).
 --resume --batch-name NAME continues unfinished stages from the same configuration.
 --reevaluate tests best and last checkpoints separately on the same new seeds.
 --batch-name sets the directory name under output_root, e.g.
@@ -62,7 +63,7 @@ CONFIG_KEYS = {
     "checkpoint_top_k", "output_root",
 }
 INTERVAL_SAMPLERS = ("original", "ebbflow", "left_full")
-OPTIONAL_CONFIG_KEYS = {"mf_epochs", "flow_ratio", "interval_sampler", "batch_size",
+OPTIONAL_CONFIG_KEYS = {"mf_epochs", "flow_ratio", "interval_sampler", "ebbflow_max_horizon", "batch_size",
                         "gradient_accumulate_every", "max_retries", "reevaluate", "eval_start_seed"}
 MEAN_FLOW_CONFIGS = {
     "train_adaptive_mean_flow_transformer_lowdim_workspace",
@@ -134,6 +135,12 @@ def load_config(path, args=None):
             raise ValueError("interval_sampler requires low-dimensional AMF")
         if cfg["interval_sampler"] not in INTERVAL_SAMPLERS:
             raise ValueError(f"interval_sampler must be one of {INTERVAL_SAMPLERS}")
+    if "ebbflow_max_horizon" in cfg:
+        if cfg.get("interval_sampler") != "ebbflow":
+            raise ValueError("ebbflow_max_horizon requires interval_sampler=ebbflow")
+        cap = cfg["ebbflow_max_horizon"]
+        if type(cap) not in (int, float) or not 0.2 <= cap <= 1.0:
+            raise ValueError("ebbflow_max_horizon must be a number in [0.2, 1.0]")
     if cfg.get("reevaluate"):
         start = cfg.get("eval_start_seed", 200000)
         if start > 2**32 - 50 or 99950 < start < 100050:
@@ -178,6 +185,8 @@ def build_train_command(cfg, job):
     ]
     if "interval_sampler" in cfg:
         command.append("training.interval_sampler=" + cfg["interval_sampler"])
+    if "ebbflow_max_horizon" in cfg:
+        command.append(f"training.ebbflow_max_horizon={cfg['ebbflow_max_horizon']}")
     if "batch_size" in cfg:
         command.extend([f"{loader}.batch_size={cfg['batch_size']}" for loader in ("dataloader", "val_dataloader")])
     if "gradient_accumulate_every" in cfg:
@@ -581,6 +590,8 @@ def main(argv=None):
     parser.add_argument("--mf-epochs", type=int, help="Trailing mixed FM/MF epochs; preceding epochs use pure FM")
     parser.add_argument("--flow-ratio", type=float, help="FM sample fraction in the mixed phase (e.g. 0.2 means 20%% FM, 80%% MF)")
     parser.add_argument("--interval-sampler", choices=INTERVAL_SAMPLERS)
+    parser.add_argument("--ebbflow-max-horizon", type=float,
+                        help="Final EbbFlow MF interval cap in [0.2, 1.0] (default 1.0)")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without importing ML packages, creating files or starting jobs")
     args = parser.parse_args(argv)
     try:
@@ -604,6 +615,9 @@ def main(argv=None):
             print(f"Mixed-phase samples: FM={cfg['flow_ratio']:.0%}, MF={1 - cfg['flow_ratio']:.0%}", flush=True)
         if "interval_sampler" in cfg:
             print(f"MF interval sampler: {cfg['interval_sampler']}", flush=True)
+        if cfg.get("interval_sampler") == "ebbflow":
+            print(f"EbbFlow horizon: 0.2 -> {cfg.get('ebbflow_max_horizon', 1.0)} "
+                  "(quadratic, 25% to 87.5% of all updates)", flush=True)
         if cfg.get("reevaluate"):
             print(f"Reevaluate best and last checkpoints with test_start_seed={cfg.get('eval_start_seed', 200000)}", flush=True)
         if args.dry_run:

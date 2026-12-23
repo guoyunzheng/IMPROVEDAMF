@@ -58,6 +58,24 @@ class BatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 batch.load_config(self.config_file(**invalid))
 
+    def test_capped_ebbflow_dry_run_preserves_300_epoch_recipe(self):
+        path = batch.DEFAULT_CONFIG.with_name("metaworld_ebbflow.json")
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            self.assertEqual(batch.main([
+                "--config", str(path), "--jobs-per-gpu", "2",
+                "--ebbflow-max-horizon", "0.5", "--dry-run"]), 0)
+        log = stream.getvalue()
+        self.assertIn("maximum concurrent training jobs: 2", log)
+        self.assertIn("pure FM=50, mixed FM/MF=250", log)
+        self.assertIn("EbbFlow horizon: 0.2 -> 0.5", log)
+        self.assertEqual(log.count("training.ebbflow_max_horizon=0.5"), 16)
+        self.assertEqual(log.count("flow_ratio=0.5"), 16)
+        for mode, cap in [("original", .5), ("left_full", .5), ("ebbflow", False),
+                          ("ebbflow", .1), ("ebbflow", 1.01), ("ebbflow", float("nan"))]:
+            with self.subTest(mode=mode, cap=cap), self.assertRaises(ValueError):
+                batch.load_config(self.config_file(interval_sampler=mode, ebbflow_max_horizon=cap))
+
     def test_retry_resumes_checkpoint_and_failed_evaluation_only(self):
         cfg = dict(self.cfg, tasks=["reach"], max_retries=1, reevaluate=True)
         directory = self.root / "experiment"

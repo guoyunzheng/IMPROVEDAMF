@@ -40,6 +40,7 @@ class EbbFlowTests(unittest.TestCase):
         self.assertEqual(len(set(recipe['tasks'])), 16)
         cfg = compose(recipe, 'example')
         self.assertEqual(cfg.training.interval_sampler, 'ebbflow')
+        self.assertEqual(cfg.training.ebbflow_max_horizon, 1.)
         self.assertEqual(cfg.training.num_epochs, 300)
         self.assertEqual(cfg.dataloader.batch_size, 256)
         actual = [scheduled_flow_ratio(i, cfg.training.num_epochs, cfg.policy.flow_ratio,
@@ -57,6 +58,18 @@ class EbbFlowTests(unittest.TestCase):
             interval_horizon('invalid', 1, 30)
         with self.assertRaises(ValueError):
             left_anchored_times((10, 20), 1.1)
+
+    def test_half_horizon_rescales_the_ramp_without_moving_the_endpoints(self):
+        # Ten planned updates per epoch, including the initial 50 pure-FM epochs.
+        for step, expected in [(500, .2), (750, .2), (1500, .248), (2000, .3333333333),
+                               (2500, .4613333333), (2625, .5), (2999, .5)]:
+            self.assertAlmostEqual(interval_horizon('ebbflow', step, 3000, max_horizon=.5), expected)
+        for invalid in (.19, 1.1, True, float('nan')):
+            with self.assertRaises(ValueError):
+                interval_horizon('ebbflow', 0, 3000, max_horizon=invalid)
+        for mode in ('original', 'left_full'):
+            with self.assertRaises(ValueError):
+                interval_horizon(mode, 0, 3000, max_horizon=.5)
 
     def test_left_anchored_coordinates(self):
         shape = (256, 20)
@@ -104,7 +117,15 @@ class SyntheticRunner(BaseLowdimRunner):
 
 class WorkspaceTests(unittest.TestCase):
     def test_cpu_training_switch_resume_and_held_out_evaluation(self):
+        self.check_training(1.)
+
+    def test_capped_training_and_resume(self):
+        self.check_training(.5)
+
+    def check_training(self, cap):
         recipe = launcher.load_config(RECIPE)
+        if cap != 1.:
+            recipe['ebbflow_max_horizon'] = cap
         recipe.update(num_epochs=4, mf_epochs=3, batch_size=4, gradient_accumulate_every=2)
         replay = ReplayBuffer.create_empty_numpy()
         rng = np.random.default_rng(5)
@@ -134,17 +155,24 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual([r['fm_ratio'] for r in rows], [1.] * 3 + [.5] * 9)
             self.assertTrue(all('mf_h_max' not in r for r in rows[:3]))
             for row, step in zip(rows[3:], [2, 2, 3, 4, 4, 5, 6, 6, 7]):
-                self.assertAlmostEqual(row['mf_h_max'], interval_horizon('ebbflow', step, 8))
+                self.assertAlmostEqual(row['mf_h_max'], interval_horizon('ebbflow', step, 8, max_horizon=cap))
                 self.assertLessEqual(row['mf_h_observed_max'], row['mf_h_max'])
                 self.assertEqual((row['fm_count'], row['mf_count']), (2, 2))
             self.assertTrue(all(np.isfinite(r['train_loss']) for r in rows))
             self.assertTrue(np.isfinite(rows[-1]['val_ema_loss']))
             self.assertEqual(workspace.optimizer_steps, 8)
+            self.assertEqual(rows[-1]['mf_h_max'], cap)
+            self.assertEqual(workspace.training_resume_state['ebbflow_max_horizon'], cap)
             # Resume midway, with stale rows on disk, and compare against continuous training.
             folder = Path(output) / 'checkpoints'
             latest = folder / 'latest.ckpt'
             shutil.copyfile(next(folder.glob('epoch=0001-*.ckpt')), latest)
             cfg.training.resume = True
+            if cap == .5:
+                cfg.training.ebbflow_max_horizon = 1.
+                with self.assertRaisesRegex(ValueError, 'ebbflow_max_horizon'):
+                    TrainMeanFlowLowdimWorkspace(cfg, output_dir=output).run()
+                cfg.training.ebbflow_max_horizon = cap
             resumed = TrainMeanFlowLowdimWorkspace(cfg, output_dir=output)
             resumed.run()
             self.assertEqual(resumed.optimizer_steps, 8)

@@ -99,6 +99,7 @@ training:
   debug: False
   resume: True
   interval_sampler: original  # original / ebbflow / left_full (MF training only)
+  ebbflow_max_horizon: 1.0  # Endpoint of the quadratic ramp from 0.2, EbbFlow only
   flow_ratio_schedule:
     enabled: True
     fm_only_fraction: 0.8
